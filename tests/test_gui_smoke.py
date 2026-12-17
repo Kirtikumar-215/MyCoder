@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -13,6 +14,7 @@ from app.container import AppContainer
 from interface.main_window import MainWindow
 
 
+@pytest.mark.gui
 def test_gui_mainwindow_smoke(tmp_path: Path) -> None:
     app = QApplication.instance() or QApplication([])
 

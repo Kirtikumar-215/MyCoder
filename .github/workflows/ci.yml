@@ -1,0 +1,85 @@
+name: MY CODER CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  linux-unit:
+    name: Linux Unit & Simulated (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies and verify environment
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pip check
+
+      - name: Install Playwright Chromium for local DOM harness tests
+        run: python -m playwright install chromium
+
+      - name: Compile all Python packages and tests
+        run: python -m compileall -q ai app automation browser computer config core database interface notifications orchestrator security tests
+
+      - name: Run offline unit and simulated pytest suite
+        run: python -m pytest -m "not gui and not windows_integration and not live_chatgpt and not live_ollama" --junitxml=linux-junit.xml -q
+
+      - name: Upload Linux test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-linux-py${{ matrix.python-version }}
+          path: linux-junit.xml
+
+  windows-checks:
+    name: Windows GUI, Security & Offline Suite (3.13)
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies and verify environment
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pip check
+
+      - name: Install Playwright Chromium for local DOM harness tests
+        run: python -m playwright install chromium
+
+      - name: Compile all Python packages and tests
+        run: python -m compileall -q ai app automation browser computer config core database interface notifications orchestrator security tests
+
+      - name: Run offline Windows suite (unit, simulated, security, offscreen GUI)
+        run: python -m pytest -m "not windows_integration and not live_chatgpt and not live_ollama" --junitxml=windows-junit.xml -q
+
+      - name: Upload Windows test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-windows-py313
+          path: windows-junit.xml

@@ -399,6 +399,8 @@ def test_workflow_orchestrator_uses_configured_20m_timeout(tmp_path: Path) -> No
         class _SingleIDE(AntigravityDesktopAdapter):
             def submit_agent_prompt(self, *, workspace_path: str, prompt: str, timeout_seconds: float = 1200.0, **_kwargs) -> AntigravityAgentResponse:
                 seen_timeouts.append(timeout_seconds)
+                (Path(workspace_path) / "x.py").write_text("def x() -> int:\n    return 1\n", encoding="utf-8")
+                (Path(workspace_path) / "test_x.py").write_text("from x import x\n\ndef test_x():\n    assert x() == 1\n", encoding="utf-8")
                 return AntigravityAgentResponse(
                     success=True,
                     prompt_sent=prompt,
@@ -456,6 +458,7 @@ def test_genuinely_unresponsive_or_dead_ide_triggers_safe_recovery(tmp_path: Pat
     assert "exited or closed" in resp.error_message.lower()
 
 
+@pytest.mark.gui
 def test_project_dashboard_displays_antigravity_heartbeat_telemetry(tmp_path: Path) -> None:
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")

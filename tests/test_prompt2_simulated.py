@@ -208,7 +208,9 @@ class _FakeAntigravityLoopAdapter(AntigravityDesktopAdapter):
     def submit_agent_prompt(self, *, workspace_path: str, prompt: str, **_kwargs) -> AntigravityAgentResponse:
         self.prompts_executed.append(prompt)
         idx = len(self.prompts_executed)
+        ws = Path(workspace_path)
         if idx == 1:
+            (ws / "helper.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
             return AntigravityAgentResponse(
                 success=True,
                 prompt_sent=prompt,
@@ -218,6 +220,11 @@ class _FakeAntigravityLoopAdapter(AntigravityDesktopAdapter):
                 completion_detected=True,
                 elapsed_seconds=1.2,
             )
+        (ws / "helper.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+        (ws / "test_helper.py").write_text(
+            "from helper import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+            encoding="utf-8",
+        )
         return AntigravityAgentResponse(
             success=True,
             prompt_sent=prompt,

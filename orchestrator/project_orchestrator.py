@@ -162,6 +162,12 @@ class MultiPhaseProjectOrchestrator:
             if on_phases_updated:
                 on_phases_updated(self._project_repo.get_phases(project.id))
 
+        def record_checkpoint(action: str, **details: object) -> None:
+            cps = list(project.metadata.get("execution_checkpoints") or [])
+            cps.append({"action": action, "timestamp": utc_now_iso(), "phase": project.current_phase, **details})
+            project.metadata["execution_checkpoints"] = cps[-40:]
+            save_and_emit_project()
+
         try:
             self._config_manager.path_validator.validate_path(project.workspace_path, must_exist=False)
             Path(project.workspace_path).mkdir(parents=True, exist_ok=True)
@@ -301,6 +307,16 @@ class MultiPhaseProjectOrchestrator:
                 next_pending = next((p for p in existing_phases if p.status != PhaseStatus.COMPLETED), None)
                 if next_pending is not None:
                     project.current_phase = next_pending.phase_number
+                ws_files_count = len(self._snapshot_workspace_files(project.workspace_path))
+                ide_busy = self._ide_adapter.is_execution_active(project.workspace_path)
+                record_checkpoint(
+                    "reconciled_on_resume",
+                    ws_files_count=ws_files_count,
+                    ide_active=ide_busy,
+                )
+                emit_activity(
+                    f"Reconciled resumed project state (phase={project.current_phase}, workspace_files={ws_files_count}, ide_active={ide_busy})."
+                )
                 save_and_emit_project()
                 if on_phases_updated:
                     on_phases_updated(existing_phases)
@@ -396,6 +412,10 @@ class MultiPhaseProjectOrchestrator:
                 )
 
                 before_snap = self._snapshot_workspace_files(project.workspace_path)
+                record_checkpoint(
+                    "before_antigravity",
+                    prompt_fp=self._supervisor.prompt_fingerprint(active_phase.antigravity_prompt),
+                )
                 ag_resp = self._submit_antigravity_resilient(
                     project=project,
                     phase_number=active_phase.phase_number,
@@ -464,6 +484,11 @@ class MultiPhaseProjectOrchestrator:
                     rel for rel, mtime in after_snap.items()
                     if before_snap.get(rel) != mtime
                 )
+                record_checkpoint(
+                    "after_antigravity",
+                    execution_id=ag_resp.execution_id,
+                    changed_files=changed_files,
+                )
 
                 # Step 4B: Local Ollama Supervisor Evidence Check
                 project.current_app = "Ollama"
@@ -473,6 +498,20 @@ class MultiPhaseProjectOrchestrator:
                     changed_files=changed_files,
                     antigravity_response=ag_resp.response_text,
                 )
+                if not evidence.passed and selected_model:
+                    repair = self._supervisor.diagnostics.attempt_bounded_workspace_repair(
+                        workspace_path=project.workspace_path,
+                        model=selected_model,
+                        initial_error=evidence.summary_note,
+                        max_attempts_per_signature=cfg.max_repeated_identical_failures,
+                        on_event=emit_activity,
+                    )
+                    if repair.repaired:
+                        evidence = self._supervisor.verify_phase_evidence(
+                            workspace_path=project.workspace_path,
+                            changed_files=changed_files,
+                            antigravity_response=ag_resp.response_text,
+                        )
 
                 active_phase.antigravity_response = ag_resp.response_text[:12000]
                 active_phase.changed_files = changed_files
@@ -725,11 +764,20 @@ class MultiPhaseProjectOrchestrator:
             return project
 
         except Exception as exc:
+            diag = self._supervisor.diagnostics.build_failure_report(
+                error_text=str(exc),
+                cwd=project.workspace_path,
+            )
+            project.metadata["last_failure_diagnosis"] = {
+                "category": diag.category.value,
+                "signature": diag.signature,
+                "summary": diag.summary,
+            }
             project.status = ProjectStatus.FAILED
             project.error_message = str(exc)
             project.current_app = "Idle"
             save_and_emit_project()
-            emit_activity(f"Project stopped due to error: {exc}")
+            emit_activity(f"Project stopped due to error ({diag.category.value}): {exc}")
             self._notifications.notify(
                 "MY CODER - Project Stopped",
                 f"{project.name} stopped: {str(exc)[:140]}",
@@ -737,7 +785,10 @@ class MultiPhaseProjectOrchestrator:
             return project
 
         finally:
-            self._browser_adapter.close_session()
+            try:
+                self._browser_adapter.close_session()
+            except Exception as close_exc:
+                logger.warning(f"Ignoring browser cleanup error so original outcome is preserved: {close_exc}")
 
     def pause_project(self, project: ProjectRecord | None = None) -> None:
         self._controller.pause()

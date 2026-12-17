@@ -170,14 +170,15 @@ class LocalReasoningEngine:
         model: str,
         chatgpt_review: str,
     ) -> tuple[bool, str]:
-        """Determine whether ChatGPT's review approves completion or requests another iteration."""
+        """Parse ChatGPT's advisory completion opinion ONLY; never sufficient without local verification."""
         lower = (chatgpt_review or "").lower()
         if "status: needs_work" in lower or "needs_work" in lower:
-            return False, "ChatGPT review returned STATUS: NEEDS_WORK"
-        if "status: complete" in lower or (
-            "complete" in lower and "not complete" not in lower and "incomplete" not in lower
-        ):
-            return True, "ChatGPT review returned STATUS: COMPLETE"
+            return False, "Advisory: ChatGPT review returned STATUS: NEEDS_WORK"
+        if "status: complete" in lower:
+            return True, "Advisory: ChatGPT review returned STATUS: COMPLETE (subject to local verification)"
+
+        if not model:
+            return False, "Advisory: No explicit STATUS: COMPLETE and no local Ollama model for classification"
 
         prompt = (
             f"ChatGPT Review Response:\n{chatgpt_review[:2000]}\n\n"

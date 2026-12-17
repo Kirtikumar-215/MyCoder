@@ -16,6 +16,7 @@ These tests never substitute mocks for the real application under test:
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import pytest
 
@@ -52,8 +53,21 @@ _LOCAL_DOM_HARNESS_HTML = """<!doctype html>
 """
 
 
+_LIVE_OPT_IN_ENV = "MYCODER_RUN_LIVE_INTEGRATION"
+
+
+def _require_live_opt_in(category: str) -> None:
+    """Skip external/live tests unless explicitly opted in via environment variable."""
+    if os.environ.get(_LIVE_OPT_IN_ENV, "").strip() != "1":
+        pytest.skip(
+            f"Live {category} test requires {_LIVE_OPT_IN_ENV}=1 (skipped in offline/default suite)."
+        )
+
+
+@pytest.mark.live_chatgpt
 def test_real_live_chatgpt_chrome_state_and_optional_prompt() -> None:
     """REAL live Chrome check against https://chatgpt.com/ (honors login/CAPTCHA gates without bypassing)."""
+    _require_live_opt_in("ChatGPT Chrome")
     adapter = ChatGPTBrowserAdapter(ChromeDetector(), target_url="https://chatgpt.com/")
     try:
         session = adapter.start_session(
@@ -87,8 +101,10 @@ def test_real_live_chatgpt_chrome_state_and_optional_prompt() -> None:
         adapter.close_session()
 
 
+@pytest.mark.windows_integration
 def test_real_windows_uia_antigravity_agent_chat_inspection() -> None:
     """REAL Windows UIA test: locates live Antigravity IDE Agent Chat controls & extracts real conversation."""
+    _require_live_opt_in("Windows UIA Antigravity IDE")
     detector = AntigravityDetector()
     adapter = AntigravityDesktopAdapter(detector, path_validator=PathValidator([Path.cwd()]))
 
@@ -112,6 +128,7 @@ def test_real_windows_uia_antigravity_agent_chat_inspection() -> None:
     assert len(resp_text) > 0
 
 
+@pytest.mark.simulated
 def test_real_playwright_dom_harness_end_to_end(tmp_path: Path) -> None:
     """REAL Playwright browser test against a local HTML DOM harness (not live chatgpt.com)."""
     html_file = tmp_path / "chatgpt_harness.html"
@@ -136,8 +153,10 @@ def test_real_playwright_dom_harness_end_to_end(tmp_path: Path) -> None:
         adapter.close_session()
 
 
+@pytest.mark.live_ollama
 def test_real_ollama_startup_and_live_inference(tmp_path: Path) -> None:
     """REAL local Ollama startup & inference test reusing installed model (no auto-download)."""
+    _require_live_opt_in("Ollama daemon/inference")
     client = OllamaClient(base_url="http://127.0.0.1:11434", connect_timeout=2.0, read_timeout=90.0)
     discovery = ModelDiscoveryService(client, vram_gb=6.0, ram_gb=16.0)
     ollama_svc = OllamaServiceManager(client, discovery, log_dir=tmp_path / "logs")

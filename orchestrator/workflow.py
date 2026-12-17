@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from typing import Callable
 
+from ai.diagnostics import OllamaDiagnosticService
 from ai.model_discovery import ModelDiscoveryService
 from ai.ollama_client import OllamaClient
 from ai.ollama_service import OllamaServiceManager
@@ -16,9 +17,14 @@ from computer.antigravity_adapter import AntigravityDesktopAdapter
 from computer.detector import AntigravityDetector
 from config.manager import ConfigManager
 from core.exceptions import EmergencyStopError, OllamaError, TaskExecutionError
-from core.models import AutomationStage, TaskRecord, TaskStatus
+from core.logging_config import get_logger
+from core.models import AutomationStage, TaskRecord, TaskStatus, utc_now_iso
 from core.task_manager import TaskManager
+from core.verifier import VerificationStatus, WorkspaceVerifier
 from notifications.service import NotificationService
+
+
+logger = get_logger("orchestrator.workflow")
 
 
 class WorkflowOrchestrator:
@@ -52,8 +58,15 @@ class WorkflowOrchestrator:
             path_validator=config_manager.path_validator,
         )
         self._reasoning = LocalReasoningEngine(ollama_client)
+        self._diagnostics = OllamaDiagnosticService(ollama_client)
         self._notifications = notification_service
         self._controller = controller or ExecutionController()
+
+    def _record_checkpoint(self, task: TaskRecord, action: str, **details: object) -> None:
+        cp_list = list(task.metadata.get("execution_checkpoints") or [])
+        cp_list.append({"action": action, "timestamp": utc_now_iso(), **details})
+        task.metadata["execution_checkpoints"] = cp_list[-30:]
+        self._task_manager.save_task(task)
 
     @property
     def controller(self) -> ExecutionController:
@@ -243,6 +256,15 @@ class WorkflowOrchestrator:
             return task
 
         except Exception as exc:
+            diag = self._diagnostics.build_failure_report(
+                error_text=str(exc),
+                cwd=task.workspace_path,
+            )
+            task.metadata["last_failure_diagnosis"] = {
+                "category": diag.category.value,
+                "signature": diag.signature,
+                "summary": diag.summary,
+            }
             self._task_manager.transition_task(
                 task,
                 TaskStatus.FAILED,
@@ -250,7 +272,7 @@ class WorkflowOrchestrator:
                 reason="Execution failed",
                 error_message=str(exc),
             )
-            emit(f"\n[ERROR] {exc}\n")
+            emit(f"\n[ERROR] ({diag.category.value}) {exc}\n")
             self._notifications.notify("MY CODER - Task Failed", f"{task.title}: {exc}")
             return task
 
@@ -281,6 +303,7 @@ class WorkflowOrchestrator:
                     AutomationStage.BROWSER_AUTOMATION,
                     f"Requesting development prompt from ChatGPT in Chrome (iteration {iteration}/{max_iterations})...",
                 )
+                self._record_checkpoint(task, "before_browser", iteration=iteration)
                 session_info = self._browser_adapter.start_session(headless=False)
                 emit(
                     f"[Browser] Session mode={session_info.mode}, "
@@ -337,6 +360,7 @@ class WorkflowOrchestrator:
                     AutomationStage.IDE_AUTOMATION,
                     f"Automating Antigravity Agent Chat via UIA (iteration {iteration}/{max_iterations}, timeout={cfg.antigravity_execution_timeout_seconds}s)...",
                 )
+                self._record_checkpoint(task, "before_antigravity", iteration=iteration)
                 before_ws_snap = self._snapshot_workspace_files(task.workspace_path)
                 ag_resp = self._submit_antigravity_or_wait_user_gate(
                     task=task,
@@ -355,6 +379,13 @@ class WorkflowOrchestrator:
                 workspace_changes = sorted(
                     rel for rel, mtime in after_ws_snap.items()
                     if before_ws_snap.get(rel) != mtime
+                )
+                self._record_checkpoint(
+                    task,
+                    "after_antigravity",
+                    iteration=iteration,
+                    execution_id=ag_resp.execution_id,
+                    changed_files=workspace_changes,
                 )
 
                 emit(
@@ -398,32 +429,79 @@ class WorkflowOrchestrator:
                     model=selected_model,
                     chatgpt_review=review_resp.response_text,
                 )
-                emit(f"\n[Review Decision] complete={is_complete} | {decision_note[:240]}\n")
+                emit(f"\n[Advisory Review Decision] complete={is_complete} | {decision_note[:240]}\n")
+
+                # Mandatory deterministic local verification gate (ChatGPT/Ollama verdict alone cannot mark COMPLETED)
+                ver_report = WorkspaceVerifier.verify_workspace(
+                    task.workspace_path,
+                    changed_files=workspace_changes,
+                    require_tests=True,
+                )
+                if not ver_report.passed and ver_report.status != VerificationStatus.NOT_VERIFIED:
+                    # Attempt bounded local Ollama diagnose -> minimal patch -> deterministic re-verify
+                    emit(f"[Deterministic Verification] {ver_report.summary} — running bounded Ollama self-repair...\n")
+                    repair = self._diagnostics.attempt_bounded_workspace_repair(
+                        workspace_path=task.workspace_path,
+                        model=selected_model,
+                        initial_error=ver_report.summary,
+                        max_attempts_per_signature=cfg.max_repeated_identical_failures,
+                        on_event=lambda msg: emit(f"[Repair] {msg}\n"),
+                    )
+                    if repair.verification is not None:
+                        ver_report = repair.verification
+
+                task.metadata["deterministic_verification"] = {
+                    "status": ver_report.status.value,
+                    "passed": ver_report.passed,
+                    "ecosystem": ver_report.ecosystem,
+                    "test_files_found": ver_report.test_files_found,
+                    "summary": ver_report.summary,
+                }
+                self._record_checkpoint(
+                    task,
+                    "after_verification",
+                    iteration=iteration,
+                    verification_status=ver_report.status.value,
+                    passed=ver_report.passed,
+                )
+                emit(f"[Deterministic Verification] status={ver_report.status.value} passed={ver_report.passed} | {ver_report.summary}\n")
 
                 final_summary = (
                     f"Iterations: {iteration}/{max_iterations}\n"
                     f"Antigravity Window: {ag_resp.window_title}\n"
-                    f"Changes: {ag_resp.changed_summary or 'Reported in Agent output'}\n\n"
+                    f"Changes: {ag_resp.changed_summary or 'Reported in Agent output'}\n"
+                    f"Deterministic Verification ({ver_report.status.value}): {ver_report.summary}\n\n"
                     f"ChatGPT Review:\n{review_resp.response_text[:1200]}\n\n"
                     f"Antigravity Output:\n{ag_resp.response_text[:1000]}"
                 )
 
-                if is_complete:
+                if ver_report.passed and ver_report.status == VerificationStatus.PASSED and is_complete:
                     return final_summary
 
-                feedback = review_resp.response_text
+                if is_complete and not (ver_report.passed and ver_report.status == VerificationStatus.PASSED):
+                    feedback = (
+                        f"Advisory review claimed COMPLETE, but local deterministic verification reported "
+                        f"{ver_report.status.value}: {ver_report.summary}"
+                    )
+                    emit(f"[Gate Blocked] {feedback}\n")
+                else:
+                    feedback = review_resp.response_text
+
                 latest_ag_prompt = self._reasoning.extract_antigravity_prompt(
                     model=selected_model,
                     task_prompt=task.prompt,
-                    chatgpt_response=review_resp.response_text,
+                    chatgpt_response=feedback,
                     code_blocks=review_resp.code_blocks,
                 )
 
             raise TaskExecutionError(
-                f"ChatGPT review did not confirm completion after {max_iterations} iteration(s): {feedback[:300]}"
+                f"Task failed deterministic verification or review after {max_iterations} iteration(s): {feedback[:300]}"
             )
         finally:
-            self._browser_adapter.close_session()
+            try:
+                self._browser_adapter.close_session()
+            except Exception as close_exc:
+                logger.warning(f"Ignoring browser cleanup error so original outcome is preserved: {close_exc}")
 
     @staticmethod
     def _snapshot_workspace_files(workspace_path: str) -> dict[str, float]:

@@ -54,27 +54,29 @@ Every phase, conversation URL, and iteration count is saved continuously in `dat
 
 ## 7. How Completion Is Verified
 
-MY CODER never marks a project complete solely because an assistant says `"Done"`:
+MY CODER never marks a task or project complete solely because ChatGPT or Ollama outputs `"STATUS: COMPLETE"` or `"Done"`:
 
-- **Per-Phase Verification**: `OllamaSupervisor` checks workspace disk changes, Python syntax (`py_compile`), test evidence, and explicit acceptance criteria before ChatGPT approves advancing phases. Bounded retries (`max_phase_retries`) and duplicate-prompt / repeated-identical-failure circuit breakers prevent infinite loops.
-- **Final Project Verification**: Completion requires **both**:
-  1. ChatGPT's explicit structured declaration: `PROJECT_STATUS: COMPLETE`, `FINAL_REVIEW: PASSED`, and `ALL_REQUIRED_PHASES: PASSED`.
-  2. Independent local verification by MY CODER (workspace files present, `py_compile` passes cleanly on changed Python modules, and `pytest` exits with code `0` when tests exist).
-- Only after verification passes does MY CODER deliver the final success notification:
-  `MY CODER — PROJECT COMPLETED SUCCESSFULLY!` along with project name, completed phases (`X/X`), and `Verification: PASSED`.
+- **Single-Task & Multi-Phase Deterministic Gate (`WorkspaceVerifier`)**: Before completing any task or declaring final project completion, MY CODER validates that all changed paths remain strictly inside the workspace (blocking `..`, absolute paths, drive letters, UNC paths, symlink escapes, and missing claimed files), runs Python compilation (`py_compile` / `compileall`) or safe `package.json` checks, and executes `pytest` / configured project tests. Zero collected tests or missing test suites return `NOT_VERIFIED` rather than `PASSED`.
+- **Per-Phase Evidence & Bounded Diagnosis (`OllamaDiagnosticService`)**: When a deterministic check fails, MY CODER classifies the error (syntax/import, assertion, build, timeout, UIA, browser gate, Ollama, filesystem security), sanitizes credentials/tokens before invoking local Ollama diagnosis, applies at most two validated minimal workspace fixes per normalized error signature, and stops cleanly with an unresolved diagnostic report if progress stalls.
 
-## 8. Running a Single-Cycle Task
+## 8. Ollama Lifecycle & Troubleshooting
+
+- **Ownership-Aware Startup**: If Ollama is stopped when a task starts and auto-start is enabled, MY CODER launches `ollama serve` with a bounded timeout and tracks its spawned PID.
+- **Safe Cleanup**: If startup is cancelled, times out, or exits prematurely, MY CODER terminates only its own spawned child PID (verifying the process name matches `ollama`) and reports the child exit code plus `logs\ollama_server.log`. Pre-existing user-managed Ollama processes are never terminated.
+- **Offline Testing vs. Live Integration Testing**: Run `.\.venv\Scripts\python.exe -m pytest -q` for deterministic offline verification. Only set `$env:MYCODER_RUN_LIVE_INTEGRATION="1"` when intentionally testing live Chrome (`-m live_chatgpt`), live Antigravity UIA (`-m windows_integration`), or live Ollama (`-m live_ollama`).
+
+## 9. Running a Single-Cycle Task
 
 1. Go to **New Task**.
 2. Enter a **Task Title**, select a validated **Workspace Path**, and write your **Development Task Instructions**.
 3. Click **Create & Start Task** and monitor live execution in **Automation Monitor**.
 
-## 9. Diagnostic Mode vs. Live Autonomous Mode
+## 10. Diagnostic Mode vs. Live Autonomous Mode
 
 - In **Settings**, keep **Diagnostic Mode** unchecked for live Chrome + Antigravity Agent Chat automation.
 - Check **Diagnostic Mode** if you want to verify local Ollama planning and readiness checks without driving Chrome or Antigravity IDE windows.
 
-## 10. Security & Privacy
+## 11. Security & Privacy
 
 - MY CODER never requires paid API keys or cloud AI subscriptions.
 - Filesystem access is validated by `PathValidator` (`C:\Windows`, `C:\Program Files`, UNC paths, and drive roots are blocked).

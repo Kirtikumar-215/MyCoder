@@ -61,6 +61,7 @@ class OllamaServiceManager:
         self._discovery = discovery
         self._log_dir = log_dir
         self._spawned_pid: int | None = None
+        self._spawned_exe_name: str = ""
 
     def find_ollama_executable(self) -> Path | None:
         """Locate the local ollama CLI/daemon executable."""
@@ -102,17 +103,34 @@ class OllamaServiceManager:
         return True, f"Disk OK ({res.free_disk_gb:.1f} GB free), RAM OK ({res.total_ram_gb:.1f} GB total)."
 
     def stop_spawned(self) -> None:
-        """Terminate only the Ollama process spawned by this manager instance, if any."""
+        """Terminate only the Ollama process spawned and owned by this manager instance."""
         if self._spawned_pid is None:
             return
         try:
             proc = psutil.Process(self._spawned_pid)
-            proc.terminate()
-            proc.wait(timeout=3.0)
+            if proc.is_running():
+                pname = ""
+                try:
+                    pname = proc.name().lower()
+                except Exception:
+                    pname = ""
+                # Confirm PID identity belongs to ollama before terminating
+                if "ollama" in pname or (self._spawned_exe_name and self._spawned_exe_name in pname):
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except psutil.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                else:
+                    logger.warning(
+                        f"Skipping termination of PID {self._spawned_pid} ('{pname}'): does not match spawned Ollama identity."
+                    )
         except Exception:
             pass
         finally:
             self._spawned_pid = None
+            self._spawned_exe_name = ""
 
     def ensure_running(
         self,
@@ -151,9 +169,11 @@ class OllamaServiceManager:
 
             log_target = subprocess.DEVNULL
             log_handle = None
+            log_path: Path | None = None
             if self._log_dir is not None:
                 self._log_dir.mkdir(parents=True, exist_ok=True)
-                log_handle = open(self._log_dir / "ollama_server.log", "a", encoding="utf-8")
+                log_path = self._log_dir / "ollama_server.log"
+                log_handle = open(log_path, "a", encoding="utf-8")
                 log_target = log_handle
 
             try:
@@ -166,10 +186,13 @@ class OllamaServiceManager:
                     close_fds=True,
                 )
                 self._spawned_pid = proc.pid
+                self._spawned_exe_name = exe.name.lower()
             finally:
                 if log_handle is not None:
                     log_handle.close()
         except OSError as exc:
+            self._spawned_pid = None
+            self._spawned_exe_name = ""
             return OllamaStartupResult(
                 is_running=False,
                 started_by_mycoder=False,
@@ -177,16 +200,30 @@ class OllamaServiceManager:
                 error_message=f"Failed to launch Ollama server: {exc}",
             )
 
+        log_hint = f" (log: {log_path})" if log_path is not None else ""
         deadline = started_at + max(2.0, startup_timeout_seconds)
         while time.monotonic() < deadline:
             if should_cancel and should_cancel():
+                self.stop_spawned()
                 return OllamaStartupResult(
                     is_running=False,
-                    started_by_mycoder=True,
+                    started_by_mycoder=False,
                     executable_path=str(exe),
                     elapsed_seconds=round(time.monotonic() - started_at, 2),
-                    error_message="Ollama startup wait cancelled.",
+                    error_message=f"Ollama startup wait cancelled; cleaned up spawned child process.{log_hint}",
                 )
+
+            exit_rc = proc.poll() if hasattr(proc, "poll") else None
+            if exit_rc is not None:
+                self.stop_spawned()
+                return OllamaStartupResult(
+                    is_running=False,
+                    started_by_mycoder=False,
+                    executable_path=str(exe),
+                    elapsed_seconds=round(time.monotonic() - started_at, 2),
+                    error_message=f"Spawned Ollama child exited prematurely with exit code {exit_rc}{log_hint}.",
+                )
+
             ok, ver, _ = self._client.is_running()
             if ok:
                 elapsed = round(time.monotonic() - started_at, 2)
@@ -201,12 +238,13 @@ class OllamaServiceManager:
             time.sleep(0.5)
 
         elapsed = round(time.monotonic() - started_at, 2)
+        self.stop_spawned()
         return OllamaStartupResult(
             is_running=False,
-            started_by_mycoder=True,
+            started_by_mycoder=False,
             executable_path=str(exe),
             elapsed_seconds=elapsed,
-            error_message=f"Ollama did not become ready within {startup_timeout_seconds:.0f}s.",
+            error_message=f"Ollama did not become ready within {startup_timeout_seconds:.0f}s (cleaned up spawned process){log_hint}.",
         )
 
     def inspect_with_optional_autostart(

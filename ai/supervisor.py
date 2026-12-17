@@ -11,9 +11,11 @@ import shutil
 import subprocess
 import sys
 
+from ai.diagnostics import OllamaDiagnosticService
 from ai.ollama_client import OllamaClient, strip_think_tags
 from ai.project_protocol import ParsedProjectDirective
 from core.exceptions import OllamaError
+from core.verifier import VerificationReport, VerificationStatus, WorkspaceVerifier
 
 
 _CRITICAL_FAILURE_PATTERNS = (
@@ -31,18 +33,22 @@ class PhaseEvidenceReport:
     """Independent local verification evidence collected after Antigravity executes a phase."""
 
     passed: bool
+    status: VerificationStatus = VerificationStatus.NOT_VERIFIED
     changed_files: list[str] = field(default_factory=list)
+    invalid_paths: list[str] = field(default_factory=list)
     syntax_errors: list[str] = field(default_factory=list)
     test_evidence_found: bool = False
     unresolved_errors: list[str] = field(default_factory=list)
+    verification_report: VerificationReport | None = None
     summary_note: str = ""
 
 
 class OllamaSupervisor:
     """Supervises multi-phase project state using local Ollama without rewriting ChatGPT prompts."""
 
-    def __init__(self, client: OllamaClient) -> None:
+    def __init__(self, client: OllamaClient, diagnostic_dir: Path | None = None) -> None:
         self._client = client
+        self.diagnostics = OllamaDiagnosticService(client, diagnostic_dir=diagnostic_dir)
 
     @staticmethod
     def prompt_fingerprint(prompt: str) -> str:
@@ -103,94 +109,84 @@ class OllamaSupervisor:
         changed_files: list[str],
         antigravity_response: str,
     ) -> PhaseEvidenceReport:
-        """Independently inspect disk changes, Python syntax, and test evidence."""
-        ws = Path(workspace_path)
-        syntax_errors: list[str] = []
-        for rel in changed_files:
-            fpath = ws / rel
-            if fpath.exists() and fpath.is_file() and fpath.suffix.lower() == ".py":
-                try:
-                    py_compile.compile(str(fpath), doraise=True)
-                except py_compile.PyCompileError as exc:
-                    syntax_errors.append(f"{rel}: {exc.msg}")
+        """Independently inspect path containment, disk changes, compilation, and test evidence."""
+        _, invalid_paths = WorkspaceVerifier.validate_changed_paths(
+            workspace_path,
+            changed_files,
+            require_existence=True,
+        )
+        ver = WorkspaceVerifier.verify_workspace(
+            workspace_path,
+            changed_files=changed_files if not invalid_paths else None,
+            require_tests=False,
+            allow_smoke_fallback=True,
+            check_changed_existence=True,
+        )
 
         lower_resp = (antigravity_response or "").lower()
-        test_evidence = bool(
-            re.search(r"\b\d+\s+passed\b", lower_resp)
+        text_test_ok = bool(
+            re.search(r"\b[1-9]\d*\s+passed\b", lower_resp)
             or "exit code: 0" in lower_resp
             or "exit code 0" in lower_resp
         )
+        pytest_check = next((c for c in ver.checks if c.name == "pytest"), None)
+        if pytest_check is not None:
+            deterministic_test_ok = pytest_check.status == "PASSED"
+        else:
+            deterministic_test_ok = False
+        test_evidence = deterministic_test_ok or (text_test_ok and len(ver.test_files_found) > 0 and ver.passed)
+
         unresolved: list[str] = []
         for marker in _CRITICAL_FAILURE_PATTERNS:
             if marker in lower_resp:
                 unresolved.append(marker)
+        if pytest_check is not None and pytest_check.status != "PASSED":
+            unresolved.append(f"pytest:{pytest_check.status}")
+        if invalid_paths:
+            unresolved.extend(invalid_paths)
 
-        passed = len(syntax_errors) == 0 and len(unresolved) == 0 and (
-            len(changed_files) > 0 or test_evidence
+        passed = (
+            len(invalid_paths) == 0
+            and len(ver.syntax_errors) == 0
+            and len(unresolved) == 0
+            and ver.passed
+            and (len(changed_files) > 0 or deterministic_test_ok)
+        )
+        ver_status = (
+            VerificationStatus.PASSED
+            if (passed and deterministic_test_ok)
+            else (VerificationStatus.FAILED if (invalid_paths or ver.syntax_errors or unresolved or not ver.passed) else VerificationStatus.NOT_VERIFIED)
         )
         notes = (
-            f"changed_files={len(changed_files)}, syntax_errors={len(syntax_errors)}, "
-            f"test_evidence={test_evidence}, unresolved={unresolved}"
+            f"status={ver_status.value}, changed_files={len(changed_files)}, invalid_paths={len(invalid_paths)}, "
+            f"syntax_errors={len(ver.syntax_errors)}, test_evidence={test_evidence}, unresolved={unresolved}"
         )
         return PhaseEvidenceReport(
             passed=passed,
+            status=ver_status,
             changed_files=list(changed_files),
-            syntax_errors=syntax_errors,
+            invalid_paths=invalid_paths,
+            syntax_errors=list(ver.syntax_errors),
             test_evidence_found=test_evidence,
             unresolved_errors=unresolved,
+            verification_report=ver,
             summary_note=notes,
         )
 
-    def verify_final_project(self, workspace_path: str) -> tuple[bool, str]:
-        """Independently verify final project files, Python compilation, and pytest suite."""
-        ws = Path(workspace_path)
-        if not ws.exists():
-            return False, f"Workspace directory does not exist: {workspace_path}"
-
-        ignore = {".git", ".venv", "__pycache__", ".pytest_cache", "node_modules"}
-        files: list[Path] = []
-        for p in ws.rglob("*"):
-            if any(part in ignore for part in p.parts):
-                continue
-            if p.is_file():
-                files.append(p)
-
-        if not files:
-            return False, "No project files exist in workspace."
-
-        py_files = [p for p in files if p.suffix.lower() == ".py"]
-        syntax_errors: list[str] = []
-        for py in py_files:
-            try:
-                py_compile.compile(str(py), doraise=True)
-            except py_compile.PyCompileError as exc:
-                syntax_errors.append(f"{py.name}: {exc.msg}")
-        if syntax_errors:
-            return False, f"Python syntax errors: {'; '.join(syntax_errors)}"
-
-        test_files = [
-            p for p in py_files
-            if p.name.startswith("test_") or p.name.endswith("_test.py")
-        ]
-        if test_files:
-            py_exec = self._find_python_for_workspace(ws)
-            if py_exec is not None:
-                try:
-                    proc = subprocess.run(
-                        [py_exec, "-m", "pytest", "-q"],
-                        cwd=str(ws),
-                        capture_output=True,
-                        text=True,
-                        timeout=60,
-                    )
-                    if proc.returncode != 0:
-                        out = (proc.stdout + "\n" + proc.stderr).strip()[-500:]
-                        return False, f"Final pytest verification failed (exit {proc.returncode}): {out}"
-                    return True, f"Verified {len(files)} file(s), {len(py_files)} Python module(s), pytest passed: {proc.stdout.strip()}"
-                except Exception as exc:
-                    return False, f"Final pytest execution error: {exc}"
-
-        return True, f"Verified {len(files)} file(s) and {len(py_files)} compiled Python module(s)."
+    def verify_final_project(
+        self,
+        workspace_path: str,
+        *,
+        require_tests: bool = True,
+        allow_smoke_fallback: bool = False,
+    ) -> tuple[bool, str]:
+        """Independently verify final project files, Python/JS build checks, and executable test suite."""
+        report = WorkspaceVerifier.verify_workspace(
+            workspace_path,
+            require_tests=require_tests,
+            allow_smoke_fallback=allow_smoke_fallback,
+        )
+        return (report.passed and report.status == VerificationStatus.PASSED), report.summary
 
     def summarize_phase(
         self,

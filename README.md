@@ -25,8 +25,8 @@ MY CODER supports both single-cycle tasks (**New Task**) and full autonomous mul
 ## Architecture
 
 - `app/` — Application entry point (`main.py`) and dependency container (`container.py`)
-- `core/` — Domain models (`TaskRecord`, `ProjectRecord`, `ProjectPhaseRecord`), `TaskStateMachine`, `TaskManager`, exceptions, and structured JSON logging
-- `ai/` — `OllamaClient`, `ModelDiscoveryService`, `OllamaServiceManager` (bounded startup & resource checks), `LocalReasoningEngine`, `project_protocol`, `OllamaSupervisor`
+- `core/` — Domain models, `TaskStateMachine`, `TaskManager`, `WorkspaceVerifier` (deterministic completion gate & path containment), exceptions, and secret-sanitized JSON logging
+- `ai/` — `OllamaClient`, `ModelDiscoveryService`, `OllamaServiceManager` (ownership-aware startup/cleanup), `LocalReasoningEngine`, `project_protocol`, `OllamaSupervisor`, and `OllamaDiagnosticService` (failure classification & bounded repair)
 - `browser/` — `ChromeDetector` and real Playwright `ChatGPTBrowserAdapter`
 - `computer/` — `AntigravityDetector` and real Windows UIA `AntigravityDesktopAdapter`
 - `automation/` — `ExecutionController` (Pause / Resume / Emergency Stop / Timeout) and retry runner
@@ -71,8 +71,33 @@ The packaged application is written to `dist\MyCoder\MyCoder.exe`.
 
 ## Running Tests
 
+### Default Offline-Safe Test Suite
+
+By default, `pytest` runs only deterministic `unit`, `simulated`, local HTML DOM, and offscreen `gui` tests. Tests that touch a real signed-in Chrome profile, active Antigravity UIA window, or live Ollama daemon are excluded automatically:
+
 ```powershell
-.\.venv\Scripts\pytest.exe
+.\.venv\Scripts\python.exe -m pytest -q
 ```
 
-See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) for detailed usage, ChatGPT sign-in setup, and troubleshooting.
+Explicit offline category runs:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -m "unit" -q
+.\.venv\Scripts\python.exe -m pytest -m "simulated" -q
+.\.venv\Scripts\python.exe -m pytest -m "not windows_integration and not live_chatgpt and not live_ollama" -q
+```
+
+### Opt-In Live Integration Tests
+
+Live service tests require setting `MYCODER_RUN_LIVE_INTEGRATION=1` explicitly and selecting the target marker:
+
+```powershell
+$env:MYCODER_RUN_LIVE_INTEGRATION="1"
+.\.venv\Scripts\python.exe -m pytest -m "live_ollama" -v
+.\.venv\Scripts\python.exe -m pytest -m "windows_integration" -v
+.\.venv\Scripts\python.exe -m pytest -m "live_chatgpt" -v
+```
+
+CI runs automated Linux (`3.11–3.13`) and Windows (`3.13`) offline suites via [.github/workflows/ci.yml](.github/workflows/ci.yml) without signing into ChatGPT or pulling Ollama models.
+
+See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) for detailed usage, verification gates, Ollama lifecycle behavior, and troubleshooting.

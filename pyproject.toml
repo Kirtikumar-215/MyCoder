@@ -14,19 +14,44 @@ dependencies = [
     "pydantic>=2.7.0",
     "psutil>=5.9.8",
     "playwright>=1.45.0",
-    "pywinauto>=0.6.8",
-    "pyautogui>=0.9.54",
-    "winotify>=1.1.0",
+    "pyperclip>=1.8.2",
+    "pywinauto>=0.6.8; sys_platform == 'win32'",
+    "pyautogui>=0.9.54; sys_platform == 'win32'",
+    "winotify>=1.1.0; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
-    "pyinstaller>=6.6.0",
+    "pyinstaller>=6.6.0; sys_platform == 'win32'",
+]
+
+[tool.setuptools.packages.find]
+include = [
+    "ai*",
+    "app*",
+    "automation*",
+    "browser*",
+    "computer*",
+    "config*",
+    "core*",
+    "database*",
+    "interface*",
+    "notifications*",
+    "orchestrator*",
+    "security*",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
 python_files = ["test_*.py"]
-addopts = "-v --tb=short"
+addopts = "-v --tb=short -m 'not windows_integration and not live_chatgpt and not live_ollama'"
+markers = [
+    "unit: Offline deterministic unit tests with zero external side effects.",
+    "simulated: Offline simulated workflow and local HTML DOM harness tests.",
+    "gui: Headless PySide6 Qt widget tests (offscreen platform).",
+    "windows_integration: Opt-in real Windows desktop UI Automation tests requiring live Antigravity IDE.",
+    "live_chatgpt: Opt-in live Chrome ChatGPT session tests requiring MYCODER_RUN_LIVE_INTEGRATION=1.",
+    "live_ollama: Opt-in live local Ollama daemon and model inference tests requiring MYCODER_RUN_LIVE_INTEGRATION=1.",
+]
