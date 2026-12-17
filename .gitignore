@@ -1,0 +1,51 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# PyInstaller packaging & build outputs
+build/
+dist/
+*.spec.bak
+
+# Local runtime state, SQLite databases & logs
+database/*.db
+database/*.db-wal
+database/*.db-shm
+database/*.sqlite*
+logs/*.log
+logs/*.log.*
+config/config.json
+config/*.tmp
+
+# Browser profile & session cookies (never commit authenticated sessions)
+browser/.chrome_profile/
+.chrome_profile/
+
+# Local test artifacts & scratch runs
+.mycoder_runs/
+
+# Environment variables & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# IDE & OS metadata
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
